@@ -26,6 +26,8 @@ const list = [
 
 const pool = new SimplePool();
 
+const PUBLISH_TIMEOUT = 10_000;
+
 export class NostrProvider extends SocialAbstract implements SocialProvider {
   override maxConcurrentJob = 5;
   identifier = 'nostr';
@@ -102,37 +104,58 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     return {};
   }
 
-  private async publish(pubkey: string, event: any) {
-    let id = '';
-    for (const relay of list) {
+  // A relay that connects and then never answers an EVENT must not hold a
+  // scheduled post open until the activity times out.
+  private async publishToRelay(relay: string, event: any) {
+    const work = (async () => {
+      const relayInstance = await Relay.connect(relay);
       try {
-        const relayInstance = await Relay.connect(relay);
-        const value = new Promise<any>((resolve) => {
-          relayInstance.subscribe([{ kinds: [1], authors: [pubkey] }], {
-            eoseTimeout: 6000,
-            onevent: (event) => {
-              resolve(event);
-            },
-            oneose: () => {
-              resolve({});
-            },
-            onclose: () => {
-              resolve({});
-            },
-          });
-        });
-
-        await relayInstance.publish(event);
-        const all = await value;
-        relayInstance.close();
-        // relayInstance.close();
-        id = id || all?.id;
-      } catch (err) {
-        /**empty**/
+        // nostr-tools resolves with '' when the relay accepted the event,
+        // otherwise with the reason it rejected it.
+        return await relayInstance.publish(event);
+      } finally {
+        try {
+          relayInstance.close();
+        } catch (err) {
+          /**empty**/
+        }
       }
+    })();
+
+    let timer: NodeJS.Timeout;
+    const timeout = new Promise<string>((resolve) => {
+      timer = setTimeout(
+        () => resolve('timeout waiting for the relay'),
+        PUBLISH_TIMEOUT
+      );
+    });
+
+    try {
+      return { relay, reason: (await Promise.race([work, timeout])) || '' };
+    } catch (err: any) {
+      return { relay, reason: err?.message || String(err) };
+    } finally {
+      clearTimeout(timer!);
+      // nobody awaits it once the race is over
+      work.catch(() => undefined);
+    }
+  }
+
+  private async publish(pubkey: string, event: any) {
+    const results = await Promise.all(
+      list.map((relay) => this.publishToRelay(relay, event))
+    );
+
+    if (!results.some((result) => !result.reason)) {
+      throw new Error(
+        `Nostr publish failed, no relay accepted event ${event.id}: ` +
+          results
+            .map((result) => `${result.relay} (${result.reason || 'unknown error'})`)
+            .join(', ')
+      );
     }
 
-    return id;
+    return event.id;
   }
 
   async authenticate(params: {
