@@ -46,6 +46,10 @@ const RELAY_LIMIT_TTL = 60 * 60 * 1000;
 // The ["EVENT", …] wrapper plus the id, pubkey, signature and tags.
 const EVENT_OVERHEAD = 1000;
 
+type DecodedProfile =
+  | { type: 'npub'; data: string }
+  | { type: 'nprofile'; data: { pubkey: string } };
+
 export class NostrProvider extends SocialAbstract implements SocialProvider {
   override maxConcurrentJob = 5;
   identifier = 'nostr';
@@ -76,6 +80,122 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         type: 'password' as const,
       },
     ];
+  }
+
+  // NIP-27: the composer inserts `nostr:<bech32>` for a picked mention.
+  mentionFormat(idOrHandle: string, name: string) {
+    const value = (idOrHandle || '').trim();
+    if (/^[0-9a-f]{64}$/i.test(value)) {
+      return `nostr:${nip19.npubEncode(value.toLowerCase())}`;
+    }
+
+    if (/^n(?:pub|profile)1[02-9ac-hj-np-z]+$/i.test(value)) {
+      return `nostr:${value.toLowerCase()}`;
+    }
+
+    return value;
+  }
+
+  override async mention(
+    token: string,
+    data: { query: string },
+    id: string,
+    integration: Integration
+  ) {
+    const query = (data?.query || '').trim().replace(/^@/, '');
+    if (!query || query.length > 128) {
+      return { none: true as const };
+    }
+
+    // A pasted npub / nprofile: decode validates the checksum and the type.
+    if (/^n(?:pub|profile)1[02-9ac-hj-np-z]+$/i.test(query)) {
+      const bech32 = query.toLowerCase();
+      try {
+        const decoded = nip19.decode(bech32) as DecodedProfile;
+        if (decoded.type !== 'npub' && decoded.type !== 'nprofile') {
+          return { none: true as const };
+        }
+
+        return [
+          {
+            id: bech32,
+            label: `${bech32.slice(0, 12)}…${bech32.slice(-6)}`,
+            image: '',
+          },
+        ];
+      } catch (err) {
+        return { none: true as const };
+      }
+    }
+
+    // NIP-05: name@domain, resolved from the domain's .well-known/nostr.json
+    const nip05 = query.match(
+      /^([a-z0-9._-]{1,64})@((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})$/i
+    );
+    if (!nip05) {
+      return { none: true as const };
+    }
+
+    const [, name, domain] = nip05;
+    try {
+      const response = await this.fetch(
+        `https://${domain.toLowerCase()}/.well-known/nostr.json?name=${encodeURIComponent(
+          name
+        )}`,
+        {
+          headers: { accept: 'application/json' },
+          signal: AbortSignal.timeout(8000),
+        } as any,
+        this.identifier
+      );
+      const document = await response.json();
+      const pubkey = document?.names?.[name.toLowerCase()];
+      if (!/^[0-9a-f]{64}$/i.test(pubkey || '')) {
+        return { none: true as const };
+      }
+
+      return [
+        {
+          id: nip19.npubEncode(pubkey.toLowerCase()),
+          label: `${name}@${domain.toLowerCase()}`,
+          image: '',
+        },
+      ];
+    } catch (err) {
+      return { none: true as const };
+    }
+  }
+
+  // NIP-27 `p` tags for every `nostr:npub1…` / `nostr:nprofile1…` in the text,
+  // deduplicated by pubkey and in order of first appearance.
+  private mentionTags(message: string): string[][] {
+    const tags: string[][] = [];
+    const seen = new Set<string>();
+
+    for (const match of (message || '').matchAll(
+      /nostr:(n(?:pub|profile)1[02-9ac-hj-np-z]{20,400})/gi
+    )) {
+      try {
+        const decoded = nip19.decode(match[1].toLowerCase()) as DecodedProfile;
+        const pubkey =
+          decoded.type === 'npub'
+            ? decoded.data
+            : decoded.type === 'nprofile'
+            ? decoded.data.pubkey
+            : undefined;
+
+        if (!pubkey || seen.has(pubkey)) {
+          continue;
+        }
+
+        seen.add(pubkey);
+        tags.push(['p', pubkey]);
+      } catch (err) {
+        // Not a valid entity - leave the text alone.
+      }
+    }
+
+    return tags;
   }
 
   async refreshToken(refresh_token: string): Promise<AuthTokenDetails> {
@@ -481,6 +601,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         kind: 1, // Text note
         content,
         tags: [
+          ...this.mentionTags(firstPost.message),
           ...this.hashtagTags(content),
           ...(await this.buildMediaTags(firstPost)),
         ],
@@ -527,6 +648,9 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         tags: [
           ['e', replyToId, '', 'reply'],
           ['p', id],
+          ...this.mentionTags(commentPost.message).filter(
+            ([, pubkey]) => pubkey !== id
+          ),
           ...this.hashtagTags(content),
           ...(await this.buildMediaTags(commentPost)),
         ],
