@@ -28,6 +28,7 @@ const state = {
   downRelays: new Set<string>(),
   silentRelays: new Set<string>(),
   closingRelays: new Set<string>(),
+  rejectedRelays: new Map<string, string>(),
   profileEvent: null as null | { kind: number; content: string },
   poolQueries: [] as { relays: string[]; filter: any }[],
 };
@@ -51,17 +52,21 @@ const mockRelayConnect = async (url: string) => {
     },
     async publish(event: SignedEvent) {
       state.published.push({ url, event });
-      if (state.closingRelays.has(url)) {
+      if (state.downRelays.has(url) || state.closingRelays.has(url)) {
         // The relay drops the connection before answering.
         handlers?.onclose?.();
-      } else if (state.silentRelays.has(url)) {
-        // A relay that stored nothing answers with end-of-stored-events.
-        handlers?.oneose?.();
-      } else {
-        // A healthy relay echoes the stored event through the subscription.
-        handlers?.onevent?.(event);
+        throw new Error(`connection closed: ${url}`);
       }
-      return 'ok';
+      if (state.silentRelays.has(url)) {
+        // Accepts the event and never answers: only the provider's timeout ends it.
+        return new Promise<string>(() => undefined);
+      }
+      const rejected = state.rejectedRelays.get(url);
+      if (rejected) {
+        return rejected;
+      }
+      // nostr-tools resolves with '' when the relay accepted the event.
+      return '';
     },
     close: () => undefined,
   };
@@ -106,6 +111,7 @@ describe('NostrProvider', () => {
     state.downRelays.clear();
     state.silentRelays.clear();
     state.closingRelays.clear();
+    state.rejectedRelays.clear();
     state.profileEvent = null;
     state.poolQueries = [];
   });
@@ -339,28 +345,44 @@ describe('NostrProvider', () => {
       expect(result.status).toBe('completed');
     });
 
-    it('falls back to a later relay when one ends its stream without the event', async () => {
-      state.silentRelays.add('wss://nos.lol');
+    it('publishes when a relay rejects the event', async () => {
+      state.rejectedRelays.set('wss://nos.lol', 'blocked: not allowed to publish');
 
       const [result] = await provider.post(pubkey(), accessToken(), [
         postDetails(),
       ]);
 
-      // Every relay received the event; the id comes from a relay that
-      // actually echoed it back, not from the silent one.
+      // Every relay still received it, and the id is the event that was sent.
       expect(state.published).toHaveLength(RELAYS.length);
-      expect(result.postId).toMatch(/^[0-9a-f]{64}$/);
-      expect(result.postId).toBe(state.published[1].event.id);
+      expect(result.postId).toBe(state.published[0].event.id);
     });
 
-    it('does not wait on a relay that closes before answering', async () => {
-      state.closingRelays.add('wss://nos.lol');
+    it('throws, naming the relays, when no relay accepts the event', async () => {
+      for (const url of RELAYS) {
+        state.rejectedRelays.set(url, 'blocked: not allowed to publish');
+      }
 
-      const [result] = await provider.post(pubkey(), accessToken(), [
-        postDetails(),
-      ]);
+      await expect(
+        provider.post(pubkey(), accessToken(), [postDetails()])
+      ).rejects.toThrow(/no relay accepted .*blocked: not allowed to publish/);
+    });
 
-      expect(result.postId).toBe(state.published[1].event.id);
+    it('does not wait for a relay that never answers', async () => {
+      jest.useFakeTimers();
+      try {
+        state.silentRelays.add('wss://nos.lol');
+
+        const pending = provider.post(pubkey(), accessToken(), [
+          postDetails(),
+        ]);
+        await jest.advanceTimersByTimeAsync(10_001);
+
+        const [result] = await pending;
+        expect(result.postId).toMatch(/^[0-9a-f]{64}$/);
+        expect(result.postId).toBe(state.published[0].event.id);
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 
