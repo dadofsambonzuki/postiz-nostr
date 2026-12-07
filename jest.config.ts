@@ -1,5 +1,7 @@
-import { getJestProjects } from '@nx/jest';
+import type { Config } from 'jest';
 
-export default {
-  projects: getJestProjects(),
+const config: Config = {
+  projects: ['<rootDir>/libraries/nestjs-libraries/jest.config.ts'],
 };
+
+export default config;
