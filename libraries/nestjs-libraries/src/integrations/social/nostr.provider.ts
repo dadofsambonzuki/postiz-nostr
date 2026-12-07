@@ -1,11 +1,13 @@
 import {
   AuthTokenDetails,
+  MediaContent,
   PostDetails,
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import dayjs from 'dayjs';
+import mime from 'mime';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { getPublicKey, Relay, finalizeEvent, SimplePool } from 'nostr-tools';
 
@@ -169,6 +171,38 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       : post.message;
   }
 
+  private async mediaDimensions(
+    media: MediaContent
+  ): Promise<string | undefined> {
+    const path = media.type === 'video' ? media.thumbnail : media.path;
+    if (!path) return undefined;
+    try {
+      const { width, height } = await this.getImageDimensions(path);
+      return width && height ? `${width}x${height}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // NIP-92: one "imeta" tag per attachment, each key/value pair as its own element.
+  private async buildMediaTags(post: PostDetails): Promise<string[][]> {
+    const tags: string[][] = [];
+    for (const media of post.media || []) {
+      const imeta = ['imeta', `url ${media.path}`];
+      const alt = (media.alt || '').replace(/\s+/g, ' ').trim();
+      if (alt) imeta.push(`alt ${alt}`);
+      const mimeType = mime.getType(media.path.split(/[?#]/)[0]);
+      if (mimeType) imeta.push(`m ${mimeType}`);
+      const dim = await this.mediaDimensions(media);
+      if (dim) imeta.push(`dim ${dim}`);
+      if (media.type === 'video' && media.thumbnail) {
+        imeta.push(`thumb ${media.thumbnail}`);
+      }
+      tags.push(imeta);
+    }
+    return tags;
+  }
+
   async post(
     id: string,
     accessToken: string,
@@ -181,7 +215,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       {
         kind: 1, // Text note
         content: this.buildContent(firstPost),
-        tags: [],
+        tags: await this.buildMediaTags(firstPost),
         created_at: Math.floor(Date.now() / 1000),
       },
       this.secretKey(password)
@@ -218,6 +252,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         tags: [
           ['e', replyToId, '', 'reply'],
           ['p', id],
+          ...(await this.buildMediaTags(commentPost)),
         ],
         created_at: Math.floor(Date.now() / 1000),
       },
