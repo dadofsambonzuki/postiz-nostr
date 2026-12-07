@@ -169,6 +169,28 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       : post.message;
   }
 
+  private hashtagTags(message: string): string[][] {
+    // Hashtags are indexed by clients from NIP-24 `t` tags, not from the text.
+    // Blank URLs first so `#fragment` inside one is never read as a hashtag.
+    const text = (message || '').replace(/\bhttps?:\/\/\S+/gi, ' ');
+    const seen = new Set<string>();
+    const tags: string[][] = [];
+    const regex = new RegExp(
+      '(^|[^\\p{L}\\p{N}_])#([\\p{L}\\p{N}_]+)',
+      'gu'
+    );
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      const tag = match[2];
+      const key = tag.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        tags.push(['t', tag]);
+      }
+    }
+    return tags;
+  }
+
   async post(
     id: string,
     accessToken: string,
@@ -181,7 +203,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       {
         kind: 1, // Text note
         content: this.buildContent(firstPost),
-        tags: [],
+        tags: this.hashtagTags(this.buildContent(firstPost)),
         created_at: Math.floor(Date.now() / 1000),
       },
       this.secretKey(password)
@@ -218,6 +240,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         tags: [
           ['e', replyToId, '', 'reply'],
           ['p', id],
+          ...this.hashtagTags(this.buildContent(commentPost)),
         ],
         created_at: Math.floor(Date.now() / 1000),
       },
