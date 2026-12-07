@@ -7,7 +7,13 @@ import {
 import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import dayjs from 'dayjs';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
-import { getPublicKey, Relay, finalizeEvent, SimplePool } from 'nostr-tools';
+import {
+  getPublicKey,
+  nip19,
+  Relay,
+  finalizeEvent,
+  SimplePool,
+} from 'nostr-tools';
 
 import WebSocket from 'ws';
 import { AuthService } from '@gitroom/helpers/auth/auth.service';
@@ -162,6 +168,37 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     }
   }
 
+  // NIP-23: the `d` tag is the article's identifier, and an event with the same
+  // d replaces the previous one, so it has to stay the same across edits.
+  private articleSlug(settings: any): string {
+    const source = `${settings?.slug || settings?.title || ''}`
+      .trim()
+      .toLowerCase();
+    const slug = source
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 80);
+
+    return slug || makeSecureId(10).toLowerCase();
+  }
+
+  private articleTags(settings: any): string[][] {
+    const tags: string[][] = [
+      ['d', this.articleSlug(settings)],
+      ['published_at', String(Math.floor(Date.now() / 1000))],
+    ];
+
+    if (settings?.title) {
+      tags.push(['title', String(settings.title)]);
+    }
+
+    if (settings?.summary) {
+      tags.push(['summary', String(settings.summary)]);
+    }
+
+    return tags;
+  }
+
   private buildContent(post: PostDetails): string {
     const mediaContent = post.media?.map((m) => m.path).join('\n\n') || '';
     return mediaContent
@@ -176,12 +213,14 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   ): Promise<PostResponse[]> {
     const { password } = AuthService.verifyJWT(accessToken) as any;
     const [firstPost] = postDetails;
+    const settings = (firstPost.settings || {}) as any;
+    const article = settings.post_type === 'article';
 
     const textEvent = finalizeEvent(
       {
-        kind: 1, // Text note
+        kind: article ? 30023 : 1, // NIP-23 long-form, or a text note
         content: this.buildContent(firstPost),
-        tags: [],
+        tags: article ? this.articleTags(settings) : [],
         created_at: Math.floor(Date.now() / 1000),
       },
       this.secretKey(password)
@@ -193,7 +232,13 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       {
         id: firstPost.id,
         postId: String(eventId),
-        releaseURL: `https://primal.net/e/${eventId}`,
+        releaseURL: article
+          ? `https://primal.net/a/${nip19.naddrEncode({
+              kind: 30023,
+              pubkey: id,
+              identifier: this.articleSlug(settings),
+            })}`
+          : `https://primal.net/e/${eventId}`,
         status: 'completed',
       },
     ];
