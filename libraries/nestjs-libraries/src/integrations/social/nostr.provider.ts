@@ -9,7 +9,13 @@ import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id'
 import dayjs from 'dayjs';
 import mime from 'mime';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
-import { getPublicKey, Relay, finalizeEvent, SimplePool } from 'nostr-tools';
+import {
+  getPublicKey,
+  Relay,
+  finalizeEvent,
+  SimplePool,
+  nip19,
+} from 'nostr-tools';
 
 import WebSocket from 'ws';
 import { AuthService } from '@gitroom/helpers/auth/auth.service';
@@ -51,9 +57,9 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     return [
       {
         key: 'password',
-        label: 'Nostr private key',
-        hint: 'A 64-character hex string, stored encrypted with this channel',
-        validation: `/^.{3,}$/`,
+        label: 'Nostr private key (nsec1… or 64-character hex)',
+        hint: 'An nsec1… key or its 64-character hex form; stored encrypted with this channel',
+        validation: `/^\\s*(nsec1[02-9ac-hj-np-z]{58}|[0-9a-fA-F]{64})\\s*$/`,
         type: 'password' as const,
       },
     ];
@@ -80,10 +86,64 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     };
   }
 
+  private normaliseSecretKey(password: string): { hex: string } | { error: string } {
+    const value = (password || '').trim();
+
+    if (!value) {
+      return {
+        error:
+          'Paste your Nostr private key: an nsec1… key or its 64-character hex form.',
+      };
+    }
+
+    if (value.toLowerCase().startsWith('nsec1')) {
+      let decoded: ReturnType<typeof nip19.decode>;
+      try {
+        decoded = nip19.decode(value);
+      } catch {
+        return {
+          error:
+            'That nsec1… key is not valid bech32 (bad checksum or character). Copy it again from your signer.',
+        };
+      }
+
+      if (decoded.type !== 'nsec') {
+        return {
+          error: `That is an ${decoded.type} key, not a private key. Paste the nsec1… private key.`,
+        };
+      }
+
+      if (decoded.data.length !== 32) {
+        return {
+          error: `That nsec decodes to ${decoded.data.length} bytes, not 32. Paste a valid nsec1… key.`,
+        };
+      }
+
+      return { hex: Buffer.from(decoded.data).toString('hex') };
+    }
+
+    if (/^[0-9a-fA-F]{64}$/.test(value)) {
+      return { hex: value.toLowerCase() };
+    }
+
+    if (/^[0-9a-fA-F]+$/.test(value)) {
+      return {
+        error: `A hex Nostr private key must be exactly 64 characters (32 bytes); this one is ${value.length}.`,
+      };
+    }
+
+    return {
+      error:
+        'Unrecognised Nostr key: paste an nsec1… key or a 64-character hex private key.',
+    };
+  }
+
   private secretKey(password: string) {
-    return Uint8Array.from(
-      (password.match(/.{1,2}/g) || []).map((byte: any) => parseInt(byte, 16))
-    );
+    const parsed = this.normaliseSecretKey(password);
+    if ('error' in parsed) {
+      throw new Error(parsed.error);
+    }
+    return Uint8Array.from(Buffer.from(parsed.hex, 'hex'));
   }
 
   // Comma or newline separated list -> ws:// and wss:// URLs only, trimmed,
@@ -225,38 +285,47 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     codeVerifier: string;
     refresh?: string;
   }) {
+    let body: { password?: string };
     try {
-      const body = JSON.parse(Buffer.from(params.code, 'base64').toString());
-
-      const pubkey = getPublicKey(this.secretKey(body.password));
-
-      const user = await this.findRelayInformation(
-        pubkey,
-        this.resolveRelays()
-      );
-
-      return {
-        id: pubkey,
-        name: user.display_name || user.displayName || user.name || 'No Name',
-        accessToken: AuthService.signJWT({ password: body.password }),
-        refreshToken: '',
-        expiresIn: dayjs().add(200, 'year').unix() - dayjs().unix(),
-        picture: user?.picture || '',
-        username: user.name || 'nousername',
-        additionalSettings: [
-          {
-            title: RELAYS_SETTING_TITLE,
-            description:
-              'Comma or newline separated relays to publish this channel to (ws:// or wss://). Leave empty to use the server default.',
-            type: 'textarea' as const,
-            value: '',
-          },
-        ],
-      };
-    } catch (e) {
-      console.log(e);
-      return 'Invalid credentials';
+      body = JSON.parse(Buffer.from(params.code, 'base64').toString());
+    } catch {
+      return 'Could not read the connection details. Close this window and try connecting again.';
     }
+
+    const parsed = this.normaliseSecretKey(body?.password || '');
+    if ('error' in parsed) {
+      return parsed.error;
+    }
+
+    const pubkey = getPublicKey(this.secretKey(parsed.hex));
+
+    let user: any = {};
+    try {
+      user = await this.findRelayInformation(pubkey, this.resolveRelays());
+    } catch {
+      user = {};
+    }
+
+    return {
+      id: pubkey,
+      name: user.display_name || user.displayName || user.name || 'No Name',
+      // Store the canonical hex form so keys connected before this change keep
+      // working, and new nsec connections sign exactly the same way.
+      accessToken: AuthService.signJWT({ password: parsed.hex }),
+      refreshToken: '',
+      expiresIn: dayjs().add(200, 'year').unix() - dayjs().unix(),
+      picture: user?.picture || '',
+      username: nip19.npubEncode(pubkey),
+      additionalSettings: [
+        {
+          title: RELAYS_SETTING_TITLE,
+          description:
+            'Comma or newline separated relays to publish this channel to (ws:// or wss://). Leave empty to use the server default.',
+          type: 'textarea' as const,
+          value: '',
+        },
+      ],
+    };
   }
 
   private buildContent(post: PostDetails): string {
