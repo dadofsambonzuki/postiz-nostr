@@ -26,6 +26,13 @@ const list = [
 
 const pool = new SimplePool();
 
+// Relay limits do not change often, and a scheduled run must not fetch NIP-11
+// for every post.
+const RELAY_LIMIT_TTL = 60 * 60 * 1000;
+
+// The ["EVENT", …] wrapper plus the id, pubkey, signature and tags.
+const EVENT_OVERHEAD = 1000;
+
 export class NostrProvider extends SocialAbstract implements SocialProvider {
   override maxConcurrentJob = 5;
   identifier = 'nostr';
@@ -36,7 +43,13 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   toolTip = 'Make sure you private a HEX key of your Nostr private key, you can get it from websites like iris.to'
 
   maxLength() {
-    return 100000;
+    // NIP-11: relays advertise the limit for a whole websocket message, not
+    // for the note. The strictest of the default public relays answers 131072
+    // bytes (temp/vault.iris.to; snort 524288, damus 1000000), and 30000
+    // characters always fit inside that even when every character is a 4-byte
+    // code point. assertContentFits() checks the real limit of the relays the
+    // channel actually publishes to before anything is signed.
+    return 30000;
   }
 
   async customFields() {
@@ -169,6 +182,68 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       : post.message;
   }
 
+  // A relay advertises the size of a whole websocket message in NIP-11, so the
+  // event JSON and its wrapper come out of the same budget.
+  private relayLimits = new Map<string, { at: number; maxMessageLength?: number }>();
+
+  private nip11Url(relay: string) {
+    return relay.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
+  }
+
+  private async relayMessageLimit(relay: string): Promise<number | undefined> {
+    const cached = this.relayLimits.get(relay);
+    const now = Date.now();
+    if (cached && now - cached.at < RELAY_LIMIT_TTL) {
+      return cached.maxMessageLength;
+    }
+
+    let maxMessageLength: number | undefined;
+    try {
+      const response = await this.fetch(this.nip11Url(relay), {
+        headers: { Accept: 'application/nostr+json' },
+      });
+      const info = await response.json();
+      const value = info?.limitation?.max_message_length;
+      if (typeof value === 'number' && value > 0) {
+        maxMessageLength = value;
+      }
+    } catch (err) {
+      // A relay that does not answer, or answers something that is not NIP-11,
+      // must never stop a post from being attempted.
+    }
+
+    this.relayLimits.set(relay, { at: now, maxMessageLength });
+    return maxMessageLength;
+  }
+
+  // Fails before signing when a note cannot fit any of the channel's relays,
+  // so the user gets the reason at publish time instead of a silent rejection.
+  protected async assertContentFits(content: string, relays: string[]) {
+    const limits = await Promise.all(
+      relays.map(async (relay) => ({
+        relay,
+        limit: await this.relayMessageLimit(relay),
+      }))
+    );
+
+    const known = limits.filter((item) => !!item.limit);
+    if (!known.length) {
+      return;
+    }
+
+    const strictest = known.reduce((a, b) => (a.limit! <= b.limit! ? a : b));
+    const bytes = Buffer.byteLength(content || '', 'utf8');
+    const used = bytes + EVENT_OVERHEAD;
+
+    if (used > strictest.limit!) {
+      throw new Error(
+        `The note is ${bytes} bytes of UTF-8, and the signed event with its envelope needs about ${EVENT_OVERHEAD} more, ` +
+          `but ${strictest.relay} accepts at most ${strictest.limit} bytes per message (its NIP-11 max_message_length). ` +
+          `Shorten the note to publish it.`
+      );
+    }
+  }
+
   async post(
     id: string,
     accessToken: string,
@@ -176,11 +251,14 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   ): Promise<PostResponse[]> {
     const { password } = AuthService.verifyJWT(accessToken) as any;
     const [firstPost] = postDetails;
+    const content = this.buildContent(firstPost);
+
+    await this.assertContentFits(content, list);
 
     const textEvent = finalizeEvent(
       {
         kind: 1, // Text note
-        content: this.buildContent(firstPost),
+        content,
         tags: [],
         created_at: Math.floor(Date.now() / 1000),
       },
@@ -210,11 +288,14 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     const { password } = AuthService.verifyJWT(accessToken) as any;
     const [commentPost] = postDetails;
     const replyToId = lastCommentId || postId;
+    const content = this.buildContent(commentPost);
+
+    await this.assertContentFits(content, list);
 
     const textEvent = finalizeEvent(
       {
         kind: 1, // Text note
-        content: this.buildContent(commentPost),
+        content,
         tags: [
           ['e', replyToId, '', 'reply'],
           ['p', id],
