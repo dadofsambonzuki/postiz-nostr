@@ -16,13 +16,16 @@ import { Integration } from '@prisma/client';
 // @ts-ignore
 global.WebSocket = WebSocket;
 
-const list = [
+const DEFAULT_RELAYS = [
   'wss://nos.lol',
   'wss://relay.damus.io',
   'wss://relay.snort.social',
   'wss://temp.iris.to',
   'wss://vault.iris.to',
 ];
+
+const RELAYS_SETTING_TITLE = 'Relays';
+const MAX_RELAYS = 20;
 
 const pool = new SimplePool();
 
@@ -77,10 +80,65 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     );
   }
 
-  private async findRelayInformation(pubkey: string) {
+  // Comma or newline separated list -> ws:// and wss:// URLs only, trimmed,
+  // deduplicated and capped. Invalid entries are dropped, never thrown.
+  private parseRelays(value: string | undefined | null): string[] {
+    const seen = new Set<string>();
+    for (const entry of (value || '').split(/[\s,]+/)) {
+      const relay = entry.trim();
+      if (!/^wss?:\/\/\S+$/i.test(relay) || seen.has(relay)) {
+        continue;
+      }
+      seen.add(relay);
+      if (seen.size >= MAX_RELAYS) {
+        break;
+      }
+    }
+    return [...seen];
+  }
+
+  private relaySettingValue(integration?: Integration): string | undefined {
+    const settings = integration?.additionalSettings;
+    if (!settings) {
+      return undefined;
+    }
+
+    let parsed: any;
+    try {
+      parsed = typeof settings === 'string' ? JSON.parse(settings) : settings;
+    } catch {
+      return undefined;
+    }
+
+    if (!Array.isArray(parsed)) {
+      return undefined;
+    }
+
+    const entry = parsed.find((p: any) => p?.title === RELAYS_SETTING_TITLE);
+    return typeof entry?.value === 'string' ? entry.value : undefined;
+  }
+
+  // Relay precedence: the channel's own list, then the install default in
+  // NOSTR_RELAYS, then the built-in public relays. A level with no valid entry
+  // falls through to the next one instead of failing the post.
+  private resolveRelays(integration?: Integration): string[] {
+    const perChannel = this.parseRelays(this.relaySettingValue(integration));
+    if (perChannel.length) {
+      return perChannel;
+    }
+
+    const installDefault = this.parseRelays(process.env.NOSTR_RELAYS);
+    if (installDefault.length) {
+      return installDefault;
+    }
+
+    return DEFAULT_RELAYS;
+  }
+
+  private async findRelayInformation(pubkey: string, relays: string[]) {
     // This queries ALL relays in parallel and resolves with
     // the first matching event from ANY relay.
-    const evt = await pool.get(list, {
+    const evt = await pool.get(relays, {
       kinds: [0],
       authors: [pubkey],
       limit: 1,
@@ -102,9 +160,9 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     return {};
   }
 
-  private async publish(pubkey: string, event: any) {
+  private async publish(pubkey: string, event: any, relays: string[]) {
     let id = '';
-    for (const relay of list) {
+    for (const relay of relays) {
       try {
         const relayInstance = await Relay.connect(relay);
         const value = new Promise<any>((resolve) => {
@@ -145,7 +203,10 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
 
       const pubkey = getPublicKey(this.secretKey(body.password));
 
-      const user = await this.findRelayInformation(pubkey);
+      const user = await this.findRelayInformation(
+        pubkey,
+        this.resolveRelays()
+      );
 
       return {
         id: pubkey,
@@ -155,6 +216,15 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         expiresIn: dayjs().add(200, 'year').unix() - dayjs().unix(),
         picture: user?.picture || '',
         username: user.name || 'nousername',
+        additionalSettings: [
+          {
+            title: RELAYS_SETTING_TITLE,
+            description:
+              'Comma or newline separated relays to publish this channel to (ws:// or wss://). Leave empty to use the server default.',
+            type: 'textarea' as const,
+            value: '',
+          },
+        ],
       };
     } catch (e) {
       console.log(e);
@@ -172,7 +242,8 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   async post(
     id: string,
     accessToken: string,
-    postDetails: PostDetails[]
+    postDetails: PostDetails[],
+    integration?: Integration
   ): Promise<PostResponse[]> {
     const { password } = AuthService.verifyJWT(accessToken) as any;
     const [firstPost] = postDetails;
@@ -187,7 +258,11 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       this.secretKey(password)
     );
 
-    const eventId = await this.publish(id, textEvent);
+    const eventId = await this.publish(
+      id,
+      textEvent,
+      this.resolveRelays(integration)
+    );
 
     return [
       {
@@ -224,7 +299,11 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       this.secretKey(password)
     );
 
-    const eventId = await this.publish(id, textEvent);
+    const eventId = await this.publish(
+      id,
+      textEvent,
+      this.resolveRelays(integration)
+    );
 
     return [
       {
