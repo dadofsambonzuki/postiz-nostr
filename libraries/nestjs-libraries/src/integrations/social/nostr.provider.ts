@@ -6,6 +6,7 @@ import {
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
+import { createHash } from 'crypto';
 import dayjs from 'dayjs';
 import mime from 'mime';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
@@ -468,6 +469,138 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       : post.message;
   }
 
+  // BUD-02 servers the media is uploaded to before the note is signed. Without
+  // one, the note keeps the Postiz URLs, which is what it did before.
+  private blossomServers(): string[] {
+    return (process.env.NOSTR_BLOSSOM_SERVERS || '')
+      .split(/[\s,]+/)
+      .map((server) => server.trim().replace(/\/+$/, ''))
+      .filter((server) => /^https?:\/\/\S+$/i.test(server))
+      .slice(0, 3);
+  }
+
+  // BUD-11: the token is a signed kind 24242 event, base64url without padding.
+  // Some servers (khatru based, so haven) decode it with a padded decoder and
+  // answer 404, which the caller retries with padding.
+  private blossomAuthorization(
+    verb: 'upload' | 'delete',
+    sha256: string,
+    mimeType: string,
+    secretKey: Uint8Array,
+    padded = false
+  ) {
+    const event = finalizeEvent(
+      {
+        kind: 24242,
+        content: `${verb === 'upload' ? 'Upload' : 'Delete'} ${sha256}`,
+        tags: [
+          ['t', verb],
+          ['x', sha256],
+          ['m', mimeType],
+          ['expiration', String(dayjs().add(10, 'minute').unix())],
+        ],
+        created_at: dayjs().unix(),
+      },
+      secretKey
+    );
+
+    const json = Buffer.from(JSON.stringify(event)).toString('base64');
+    const token = padded
+      ? json
+      : json.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+    return `Nostr ${token}`;
+  }
+
+  private async uploadToBlossom(
+    server: string,
+    bytes: Buffer,
+    mimeType: string,
+    secretKey: Uint8Array
+  ): Promise<{ url: string; sha256: string }> {
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+
+    for (const padded of [false, true]) {
+      try {
+        const response = await this.fetch(`${server}/upload`, {
+          method: 'PUT',
+          headers: {
+            Authorization: this.blossomAuthorization(
+              'upload',
+              sha256,
+              mimeType,
+              secretKey,
+              padded
+            ),
+            'Content-Type': mimeType,
+          },
+          body: bytes as unknown as BodyInit,
+        });
+
+        const descriptor = await response
+          .json()
+          .catch(() => ({} as { url?: string }));
+        if (descriptor?.url) {
+          return { url: descriptor.url, sha256 };
+        }
+      } catch (err) {
+        // A server that rejects the unpadded BUD-11 token answers 404 here;
+        // the padded form is tried next.
+      }
+    }
+
+    throw new Error(`Blossom ${server} did not return a blob url`);
+  }
+
+  // Uploads every attachment and rewrites its path to the Blossom url, so the
+  // signed note does not depend on this Postiz instance staying online. A
+  // server that fails keeps the original url for that attachment: losing the
+  // post is worse than publishing one that still points here.
+  private async mirrorMediaToBlossom(
+    post: PostDetails,
+    secretKey: Uint8Array
+  ): Promise<PostDetails> {
+    const servers = this.blossomServers();
+    if (!servers.length || !post.media?.length) {
+      return post;
+    }
+
+    const media: MediaContent[] = [];
+    for (const item of post.media) {
+      try {
+        const url = item.path?.startsWith('http')
+          ? item.path
+          : `${process.env.FRONTEND_URL}/${item.path}`;
+        const bytes = await this.readOrFetch(url);
+        const extension = item.path.split(/[?#]/)[0];
+        const mimeType =
+          mime.getType(extension) ||
+          (item.type === 'video' ? 'video/mp4' : 'application/octet-stream');
+
+        let uploaded: { url: string; sha256: string } | undefined;
+        for (const server of servers) {
+          try {
+            uploaded = await this.uploadToBlossom(
+              server,
+              bytes,
+              mimeType,
+              secretKey
+            );
+            break;
+          } catch (err) {
+            /** try the next server **/
+          }
+        }
+
+        media.push(uploaded ? { ...item, path: uploaded.url } : item);
+      } catch (err) {
+        media.push(item);
+      }
+    }
+
+    return { ...post, media };
+  }
+
   // A relay advertises the size of a whole websocket message in NIP-11, so the
   // event JSON and its wrapper come out of the same budget.
   private relayLimits = new Map<string, { at: number; maxMessageLength?: number }>();
@@ -592,7 +725,10 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   ): Promise<PostResponse[]> {
     const { password } = AuthService.verifyJWT(accessToken) as any;
     const [firstPost] = postDetails;
-    const content = this.buildContent(firstPost);
+    const secretKey = this.secretKey(password);
+    // Blossom first: the note and its imeta tags must carry the blob urls.
+    const mirrored = await this.mirrorMediaToBlossom(firstPost, secretKey);
+    const content = this.buildContent(mirrored);
 
     await this.assertContentFits(content, this.resolveRelays(integration));
 
@@ -603,11 +739,11 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         tags: [
           ...this.mentionTags(firstPost.message),
           ...this.hashtagTags(content),
-          ...(await this.buildMediaTags(firstPost)),
+          ...(await this.buildMediaTags(mirrored)),
         ],
         created_at: Math.floor(Date.now() / 1000),
       },
-      this.secretKey(password)
+      secretKey
     );
 
     const eventId = await this.publish(
@@ -637,7 +773,9 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     const { password } = AuthService.verifyJWT(accessToken) as any;
     const [commentPost] = postDetails;
     const replyToId = lastCommentId || postId;
-    const content = this.buildContent(commentPost);
+    const secretKey = this.secretKey(password);
+    const mirrored = await this.mirrorMediaToBlossom(commentPost, secretKey);
+    const content = this.buildContent(mirrored);
 
     await this.assertContentFits(content, this.resolveRelays(integration));
 
@@ -656,7 +794,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         ],
         created_at: Math.floor(Date.now() / 1000),
       },
-      this.secretKey(password)
+      secretKey
     );
 
     const eventId = await this.publish(
