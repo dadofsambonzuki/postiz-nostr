@@ -33,7 +33,8 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   isBetweenSteps = false;
   scopes = [] as string[];
   editor = 'normal' as const;
-  toolTip = 'Make sure you private a HEX key of your Nostr private key, you can get it from websites like iris.to'
+  toolTip =
+    'Paste your Nostr private key as a 64-character hex string — it is stored encrypted with this channel.'
 
   maxLength() {
     return 100000;
@@ -44,6 +45,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       {
         key: 'password',
         label: 'Nostr private key',
+        hint: 'A 64-character hex string, stored encrypted with this channel',
         validation: `/^.{3,}$/`,
         type: 'password' as const,
       },
