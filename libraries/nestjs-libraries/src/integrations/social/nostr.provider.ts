@@ -1,13 +1,21 @@
 import {
   AuthTokenDetails,
+  MediaContent,
   PostDetails,
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import dayjs from 'dayjs';
+import mime from 'mime';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
-import { getPublicKey, Relay, finalizeEvent, SimplePool } from 'nostr-tools';
+import {
+  getPublicKey,
+  Relay,
+  finalizeEvent,
+  SimplePool,
+  nip19,
+} from 'nostr-tools';
 
 import WebSocket from 'ws';
 import { AuthService } from '@gitroom/helpers/auth/auth.service';
@@ -16,7 +24,7 @@ import { Integration } from '@prisma/client';
 // @ts-ignore
 global.WebSocket = WebSocket;
 
-const list = [
+const DEFAULT_RELAYS = [
   'wss://nos.lol',
   'wss://relay.damus.io',
   'wss://relay.snort.social',
@@ -24,7 +32,12 @@ const list = [
   'wss://vault.iris.to',
 ];
 
+const RELAYS_SETTING_TITLE = 'Relays';
+const MAX_RELAYS = 20;
+
 const pool = new SimplePool();
+
+const PUBLISH_TIMEOUT = 10_000;
 
 // Relay limits do not change often, and a scheduled run must not fetch NIP-11
 // for every post.
@@ -40,7 +53,8 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   isBetweenSteps = false;
   scopes = [] as string[];
   editor = 'normal' as const;
-  toolTip = 'Make sure you private a HEX key of your Nostr private key, you can get it from websites like iris.to'
+  toolTip =
+    'Paste your Nostr private key as a 64-character hex string — it is stored encrypted with this channel.'
 
   maxLength() {
     // NIP-11: relays advertise the limit for a whole websocket message, not
@@ -56,8 +70,9 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     return [
       {
         key: 'password',
-        label: 'Nostr private key',
-        validation: `/^.{3,}$/`,
+        label: 'Nostr private key (nsec1… or 64-character hex)',
+        hint: 'An nsec1… key or its 64-character hex form; stored encrypted with this channel',
+        validation: `/^\\s*(nsec1[02-9ac-hj-np-z]{58}|[0-9a-fA-F]{64})\\s*$/`,
         type: 'password' as const,
       },
     ];
@@ -84,16 +99,125 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     };
   }
 
-  private secretKey(password: string) {
-    return Uint8Array.from(
-      (password.match(/.{1,2}/g) || []).map((byte: any) => parseInt(byte, 16))
-    );
+  private normaliseSecretKey(password: string): { hex: string } | { error: string } {
+    const value = (password || '').trim();
+
+    if (!value) {
+      return {
+        error:
+          'Paste your Nostr private key: an nsec1… key or its 64-character hex form.',
+      };
+    }
+
+    if (value.toLowerCase().startsWith('nsec1')) {
+      let decoded: ReturnType<typeof nip19.decode>;
+      try {
+        decoded = nip19.decode(value);
+      } catch {
+        return {
+          error:
+            'That nsec1… key is not valid bech32 (bad checksum or character). Copy it again from your signer.',
+        };
+      }
+
+      if (decoded.type !== 'nsec') {
+        return {
+          error: `That is an ${decoded.type} key, not a private key. Paste the nsec1… private key.`,
+        };
+      }
+
+      if (decoded.data.length !== 32) {
+        return {
+          error: `That nsec decodes to ${decoded.data.length} bytes, not 32. Paste a valid nsec1… key.`,
+        };
+      }
+
+      return { hex: Buffer.from(decoded.data).toString('hex') };
+    }
+
+    if (/^[0-9a-fA-F]{64}$/.test(value)) {
+      return { hex: value.toLowerCase() };
+    }
+
+    if (/^[0-9a-fA-F]+$/.test(value)) {
+      return {
+        error: `A hex Nostr private key must be exactly 64 characters (32 bytes); this one is ${value.length}.`,
+      };
+    }
+
+    return {
+      error:
+        'Unrecognised Nostr key: paste an nsec1… key or a 64-character hex private key.',
+    };
   }
 
-  private async findRelayInformation(pubkey: string) {
+  private secretKey(password: string) {
+    const parsed = this.normaliseSecretKey(password);
+    if ('error' in parsed) {
+      throw new Error(parsed.error);
+    }
+    return Uint8Array.from(Buffer.from(parsed.hex, 'hex'));
+  }
+
+  // Comma or newline separated list -> ws:// and wss:// URLs only, trimmed,
+  // deduplicated and capped. Invalid entries are dropped, never thrown.
+  private parseRelays(value: string | undefined | null): string[] {
+    const seen = new Set<string>();
+    for (const entry of (value || '').split(/[\s,]+/)) {
+      const relay = entry.trim();
+      if (!/^wss?:\/\/\S+$/i.test(relay) || seen.has(relay)) {
+        continue;
+      }
+      seen.add(relay);
+      if (seen.size >= MAX_RELAYS) {
+        break;
+      }
+    }
+    return [...seen];
+  }
+
+  private relaySettingValue(integration?: Integration): string | undefined {
+    const settings = integration?.additionalSettings;
+    if (!settings) {
+      return undefined;
+    }
+
+    let parsed: any;
+    try {
+      parsed = typeof settings === 'string' ? JSON.parse(settings) : settings;
+    } catch {
+      return undefined;
+    }
+
+    if (!Array.isArray(parsed)) {
+      return undefined;
+    }
+
+    const entry = parsed.find((p: any) => p?.title === RELAYS_SETTING_TITLE);
+    return typeof entry?.value === 'string' ? entry.value : undefined;
+  }
+
+  // Relay precedence: the channel's own list, then the install default in
+  // NOSTR_RELAYS, then the built-in public relays. A level with no valid entry
+  // falls through to the next one instead of failing the post.
+  private resolveRelays(integration?: Integration): string[] {
+    const perChannel = this.parseRelays(this.relaySettingValue(integration));
+    if (perChannel.length) {
+      return perChannel;
+    }
+
+    const installDefault = this.parseRelays(process.env.NOSTR_RELAYS);
+    if (installDefault.length) {
+      return installDefault;
+    }
+
+    return DEFAULT_RELAYS;
+  }
+
+  private async findRelayInformation(pubkey: string, relays: string[]) {
     // This queries ALL relays in parallel and resolves with
     // the first matching event from ANY relay.
-    const evt = await pool.get(list, {
+    const evt = await pool.get(relays, {
       kinds: [0],
       authors: [pubkey],
       limit: 1,
@@ -115,37 +239,58 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     return {};
   }
 
-  private async publish(pubkey: string, event: any) {
-    let id = '';
-    for (const relay of list) {
+  // A relay that connects and then never answers an EVENT must not hold a
+  // scheduled post open until the activity times out.
+  private async publishToRelay(relay: string, event: any) {
+    const work = (async () => {
+      const relayInstance = await Relay.connect(relay);
       try {
-        const relayInstance = await Relay.connect(relay);
-        const value = new Promise<any>((resolve) => {
-          relayInstance.subscribe([{ kinds: [1], authors: [pubkey] }], {
-            eoseTimeout: 6000,
-            onevent: (event) => {
-              resolve(event);
-            },
-            oneose: () => {
-              resolve({});
-            },
-            onclose: () => {
-              resolve({});
-            },
-          });
-        });
-
-        await relayInstance.publish(event);
-        const all = await value;
-        relayInstance.close();
-        // relayInstance.close();
-        id = id || all?.id;
-      } catch (err) {
-        /**empty**/
+        // nostr-tools resolves with '' when the relay accepted the event,
+        // otherwise with the reason it rejected it.
+        return await relayInstance.publish(event);
+      } finally {
+        try {
+          relayInstance.close();
+        } catch (err) {
+          /**empty**/
+        }
       }
+    })();
+
+    let timer: NodeJS.Timeout;
+    const timeout = new Promise<string>((resolve) => {
+      timer = setTimeout(
+        () => resolve('timeout waiting for the relay'),
+        PUBLISH_TIMEOUT
+      );
+    });
+
+    try {
+      return { relay, reason: (await Promise.race([work, timeout])) || '' };
+    } catch (err: any) {
+      return { relay, reason: err?.message || String(err) };
+    } finally {
+      clearTimeout(timer!);
+      // nobody awaits it once the race is over
+      work.catch(() => undefined);
+    }
+  }
+
+  private async publish(pubkey: string, event: any, relays: string[]) {
+    const results = await Promise.all(
+      relays.map((relay) => this.publishToRelay(relay, event))
+    );
+
+    if (!results.some((result) => !result.reason)) {
+      throw new Error(
+        `Nostr publish failed, no relay accepted event ${event.id}: ` +
+          results
+            .map((result) => `${result.relay} (${result.reason || 'unknown error'})`)
+            .join(', ')
+      );
     }
 
-    return id;
+    return event.id;
   }
 
   async authenticate(params: {
@@ -153,26 +298,47 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     codeVerifier: string;
     refresh?: string;
   }) {
+    let body: { password?: string };
     try {
-      const body = JSON.parse(Buffer.from(params.code, 'base64').toString());
-
-      const pubkey = getPublicKey(this.secretKey(body.password));
-
-      const user = await this.findRelayInformation(pubkey);
-
-      return {
-        id: pubkey,
-        name: user.display_name || user.displayName || user.name || 'No Name',
-        accessToken: AuthService.signJWT({ password: body.password }),
-        refreshToken: '',
-        expiresIn: dayjs().add(200, 'year').unix() - dayjs().unix(),
-        picture: user?.picture || '',
-        username: user.name || 'nousername',
-      };
-    } catch (e) {
-      console.log(e);
-      return 'Invalid credentials';
+      body = JSON.parse(Buffer.from(params.code, 'base64').toString());
+    } catch {
+      return 'Could not read the connection details. Close this window and try connecting again.';
     }
+
+    const parsed = this.normaliseSecretKey(body?.password || '');
+    if ('error' in parsed) {
+      return parsed.error;
+    }
+
+    const pubkey = getPublicKey(this.secretKey(parsed.hex));
+
+    let user: any = {};
+    try {
+      user = await this.findRelayInformation(pubkey, this.resolveRelays());
+    } catch {
+      user = {};
+    }
+
+    return {
+      id: pubkey,
+      name: user.display_name || user.displayName || user.name || 'No Name',
+      // Store the canonical hex form so keys connected before this change keep
+      // working, and new nsec connections sign exactly the same way.
+      accessToken: AuthService.signJWT({ password: parsed.hex }),
+      refreshToken: '',
+      expiresIn: dayjs().add(200, 'year').unix() - dayjs().unix(),
+      picture: user?.picture || '',
+      username: nip19.npubEncode(pubkey),
+      additionalSettings: [
+        {
+          title: RELAYS_SETTING_TITLE,
+          description:
+            'Comma or newline separated relays to publish this channel to (ws:// or wss://). Leave empty to use the server default.',
+          type: 'textarea' as const,
+          value: '',
+        },
+      ],
+    };
   }
 
   private buildContent(post: PostDetails): string {
@@ -244,28 +410,90 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     }
   }
 
+  private async mediaDimensions(
+    media: MediaContent
+  ): Promise<string | undefined> {
+    const path = media.type === 'video' ? media.thumbnail : media.path;
+    if (!path) return undefined;
+    try {
+      const { width, height } = await this.getImageDimensions(path);
+      return width && height ? `${width}x${height}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // NIP-92: one "imeta" tag per attachment, each key/value pair as its own element.
+  private async buildMediaTags(post: PostDetails): Promise<string[][]> {
+    const tags: string[][] = [];
+    for (const media of post.media || []) {
+      const imeta = ['imeta', `url ${media.path}`];
+      const alt = (media.alt || '').replace(/\s+/g, ' ').trim();
+      if (alt) imeta.push(`alt ${alt}`);
+      const mimeType = mime.getType(media.path.split(/[?#]/)[0]);
+      if (mimeType) imeta.push(`m ${mimeType}`);
+      const dim = await this.mediaDimensions(media);
+      if (dim) imeta.push(`dim ${dim}`);
+      if (media.type === 'video' && media.thumbnail) {
+        imeta.push(`thumb ${media.thumbnail}`);
+      }
+      tags.push(imeta);
+    }
+    return tags;
+  }
+
+  private hashtagTags(message: string): string[][] {
+    // Hashtags are indexed by clients from NIP-24 `t` tags, not from the text.
+    // Blank URLs first so `#fragment` inside one is never read as a hashtag.
+    const text = (message || '').replace(/\bhttps?:\/\/\S+/gi, ' ');
+    const seen = new Set<string>();
+    const tags: string[][] = [];
+    const regex = new RegExp(
+      '(^|[^\\p{L}\\p{N}_])#([\\p{L}\\p{N}_]+)',
+      'gu'
+    );
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      const tag = match[2];
+      const key = tag.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        tags.push(['t', tag]);
+      }
+    }
+    return tags;
+  }
+
   async post(
     id: string,
     accessToken: string,
-    postDetails: PostDetails[]
+    postDetails: PostDetails[],
+    integration?: Integration
   ): Promise<PostResponse[]> {
     const { password } = AuthService.verifyJWT(accessToken) as any;
     const [firstPost] = postDetails;
     const content = this.buildContent(firstPost);
 
-    await this.assertContentFits(content, list);
+    await this.assertContentFits(content, this.resolveRelays(integration));
 
     const textEvent = finalizeEvent(
       {
         kind: 1, // Text note
         content,
-        tags: [],
+        tags: [
+          ...this.hashtagTags(content),
+          ...(await this.buildMediaTags(firstPost)),
+        ],
         created_at: Math.floor(Date.now() / 1000),
       },
       this.secretKey(password)
     );
 
-    const eventId = await this.publish(id, textEvent);
+    const eventId = await this.publish(
+      id,
+      textEvent,
+      this.resolveRelays(integration)
+    );
 
     return [
       {
@@ -290,7 +518,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     const replyToId = lastCommentId || postId;
     const content = this.buildContent(commentPost);
 
-    await this.assertContentFits(content, list);
+    await this.assertContentFits(content, this.resolveRelays(integration));
 
     const textEvent = finalizeEvent(
       {
@@ -299,13 +527,19 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         tags: [
           ['e', replyToId, '', 'reply'],
           ['p', id],
+          ...this.hashtagTags(content),
+          ...(await this.buildMediaTags(commentPost)),
         ],
         created_at: Math.floor(Date.now() / 1000),
       },
       this.secretKey(password)
     );
 
-    const eventId = await this.publish(id, textEvent);
+    const eventId = await this.publish(
+      id,
+      textEvent,
+      this.resolveRelays(integration)
+    );
 
     return [
       {
