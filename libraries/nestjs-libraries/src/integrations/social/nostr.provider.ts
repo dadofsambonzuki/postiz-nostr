@@ -1,4 +1,5 @@
 import {
+  AnalyticsData,
   AuthTokenDetails,
   PostDetails,
   PostResponse,
@@ -232,6 +233,113 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         postId: String(eventId),
         releaseURL: `https://primal.net/e/${eventId}`,
         status: 'completed',
+      },
+    ];
+  }
+
+  // The relays the channel reads from. A parallel PR makes this come from the
+  // channel's settings and NOSTR_RELAYS; analytics only needs the list.
+  private relayList(): string[] {
+    return list;
+  }
+
+  // Relays are the only source: every interaction that names this account in a
+  // `p` tag is reachable with a filter, so the graph is built from what the
+  // relays actually store rather than from an API.
+  analyticsDays() {
+    return [7, 30, 90];
+  }
+
+  // analytics() honours `offset`, so the previous period is loaded the same way.
+  analyticsPreviousPeriod = true;
+
+  async analytics(
+    id: string,
+    accessToken: string,
+    date: number,
+    offset = 0
+  ): Promise<AnalyticsData[]> {
+    const end = dayjs().subtract(offset, 'day').endOf('day');
+    const start = end.subtract(date - 1, 'day').startOf('day');
+    const since = start.unix();
+    const until = end.unix();
+
+    const fetchEvents = async (filter: any) => {
+      try {
+        // maxWait keeps one silent relay from holding the whole panel open.
+        return await pool.querySync(this.relayList(), filter, { maxWait: 8000 });
+      } catch (err) {
+        return [];
+      }
+    };
+
+    const [interactions, contacts] = await Promise.all([
+      fetchEvents({
+        kinds: [1, 6, 7, 9735],
+        '#p': [id],
+        since,
+        until,
+        limit: 5000,
+      }),
+      fetchEvents({ kinds: [3], '#p': [id], limit: 5000 }),
+    ]);
+
+    const days: string[] = [];
+    for (
+      let day = start.startOf('day');
+      day.isBefore(end);
+      day = day.add(1, 'day')
+    ) {
+      days.push(day.format('YYYY-MM-DD'));
+    }
+
+    const dailySeries = (predicate: (event: any) => boolean) => {
+      const counts = new Map<string, number>(days.map((day) => [day, 0]));
+      for (const event of interactions.filter(predicate)) {
+        const day = dayjs.unix(event.created_at).format('YYYY-MM-DD');
+        if (counts.has(day)) {
+          counts.set(day, (counts.get(day) || 0) + 1);
+        }
+      }
+      return days.map((day) => ({
+        date: day,
+        total: String(counts.get(day) || 0),
+      }));
+    };
+
+    return [
+      {
+        label: 'Reactions',
+        percentageChange: 0,
+        data: dailySeries((event) => event.kind === 7),
+      },
+      {
+        label: 'Reposts',
+        percentageChange: 0,
+        data: dailySeries((event) => event.kind === 6),
+      },
+      {
+        label: 'Replies',
+        percentageChange: 0,
+        // a note that tags the account is a reply unless the account wrote it
+        data: dailySeries((event) => event.kind === 1 && event.pubkey !== id),
+      },
+      {
+        label: 'Zaps',
+        percentageChange: 0,
+        data: dailySeries((event) => event.kind === 9735),
+      },
+      {
+        label: 'Followers',
+        percentageChange: 0,
+        // a level, not a flow: the latest contact lists that name the account
+        aggregation: 'latest',
+        data: [
+          {
+            date: end.format('YYYY-MM-DD'),
+            total: String(new Set(contacts.map((event) => event.pubkey)).size),
+          },
+        ],
       },
     ];
   }
