@@ -1,11 +1,13 @@
 import {
   AuthTokenDetails,
+  MediaContent,
   PostDetails,
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import dayjs from 'dayjs';
+import mime from 'mime';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { getPublicKey, Relay, finalizeEvent, SimplePool } from 'nostr-tools';
 
@@ -29,6 +31,8 @@ const MAX_RELAYS = 20;
 
 const pool = new SimplePool();
 
+const PUBLISH_TIMEOUT = 10_000;
+
 export class NostrProvider extends SocialAbstract implements SocialProvider {
   override maxConcurrentJob = 5;
   identifier = 'nostr';
@@ -36,7 +40,8 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   isBetweenSteps = false;
   scopes = [] as string[];
   editor = 'normal' as const;
-  toolTip = 'Make sure you private a HEX key of your Nostr private key, you can get it from websites like iris.to'
+  toolTip =
+    'Paste your Nostr private key as a 64-character hex string — it is stored encrypted with this channel.'
 
   maxLength() {
     return 100000;
@@ -47,6 +52,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       {
         key: 'password',
         label: 'Nostr private key',
+        hint: 'A 64-character hex string, stored encrypted with this channel',
         validation: `/^.{3,}$/`,
         type: 'password' as const,
       },
@@ -160,37 +166,58 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     return {};
   }
 
-  private async publish(pubkey: string, event: any, relays: string[]) {
-    let id = '';
-    for (const relay of relays) {
+  // A relay that connects and then never answers an EVENT must not hold a
+  // scheduled post open until the activity times out.
+  private async publishToRelay(relay: string, event: any) {
+    const work = (async () => {
+      const relayInstance = await Relay.connect(relay);
       try {
-        const relayInstance = await Relay.connect(relay);
-        const value = new Promise<any>((resolve) => {
-          relayInstance.subscribe([{ kinds: [1], authors: [pubkey] }], {
-            eoseTimeout: 6000,
-            onevent: (event) => {
-              resolve(event);
-            },
-            oneose: () => {
-              resolve({});
-            },
-            onclose: () => {
-              resolve({});
-            },
-          });
-        });
-
-        await relayInstance.publish(event);
-        const all = await value;
-        relayInstance.close();
-        // relayInstance.close();
-        id = id || all?.id;
-      } catch (err) {
-        /**empty**/
+        // nostr-tools resolves with '' when the relay accepted the event,
+        // otherwise with the reason it rejected it.
+        return await relayInstance.publish(event);
+      } finally {
+        try {
+          relayInstance.close();
+        } catch (err) {
+          /**empty**/
+        }
       }
+    })();
+
+    let timer: NodeJS.Timeout;
+    const timeout = new Promise<string>((resolve) => {
+      timer = setTimeout(
+        () => resolve('timeout waiting for the relay'),
+        PUBLISH_TIMEOUT
+      );
+    });
+
+    try {
+      return { relay, reason: (await Promise.race([work, timeout])) || '' };
+    } catch (err: any) {
+      return { relay, reason: err?.message || String(err) };
+    } finally {
+      clearTimeout(timer!);
+      // nobody awaits it once the race is over
+      work.catch(() => undefined);
+    }
+  }
+
+  private async publish(pubkey: string, event: any, relays: string[]) {
+    const results = await Promise.all(
+      relays.map((relay) => this.publishToRelay(relay, event))
+    );
+
+    if (!results.some((result) => !result.reason)) {
+      throw new Error(
+        `Nostr publish failed, no relay accepted event ${event.id}: ` +
+          results
+            .map((result) => `${result.relay} (${result.reason || 'unknown error'})`)
+            .join(', ')
+      );
     }
 
-    return id;
+    return event.id;
   }
 
   async authenticate(params: {
@@ -239,6 +266,60 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       : post.message;
   }
 
+  private async mediaDimensions(
+    media: MediaContent
+  ): Promise<string | undefined> {
+    const path = media.type === 'video' ? media.thumbnail : media.path;
+    if (!path) return undefined;
+    try {
+      const { width, height } = await this.getImageDimensions(path);
+      return width && height ? `${width}x${height}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // NIP-92: one "imeta" tag per attachment, each key/value pair as its own element.
+  private async buildMediaTags(post: PostDetails): Promise<string[][]> {
+    const tags: string[][] = [];
+    for (const media of post.media || []) {
+      const imeta = ['imeta', `url ${media.path}`];
+      const alt = (media.alt || '').replace(/\s+/g, ' ').trim();
+      if (alt) imeta.push(`alt ${alt}`);
+      const mimeType = mime.getType(media.path.split(/[?#]/)[0]);
+      if (mimeType) imeta.push(`m ${mimeType}`);
+      const dim = await this.mediaDimensions(media);
+      if (dim) imeta.push(`dim ${dim}`);
+      if (media.type === 'video' && media.thumbnail) {
+        imeta.push(`thumb ${media.thumbnail}`);
+      }
+      tags.push(imeta);
+    }
+    return tags;
+  }
+
+  private hashtagTags(message: string): string[][] {
+    // Hashtags are indexed by clients from NIP-24 `t` tags, not from the text.
+    // Blank URLs first so `#fragment` inside one is never read as a hashtag.
+    const text = (message || '').replace(/\bhttps?:\/\/\S+/gi, ' ');
+    const seen = new Set<string>();
+    const tags: string[][] = [];
+    const regex = new RegExp(
+      '(^|[^\\p{L}\\p{N}_])#([\\p{L}\\p{N}_]+)',
+      'gu'
+    );
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      const tag = match[2];
+      const key = tag.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        tags.push(['t', tag]);
+      }
+    }
+    return tags;
+  }
+
   async post(
     id: string,
     accessToken: string,
@@ -252,7 +333,10 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       {
         kind: 1, // Text note
         content: this.buildContent(firstPost),
-        tags: [],
+        tags: [
+          ...this.hashtagTags(this.buildContent(firstPost)),
+          ...(await this.buildMediaTags(firstPost)),
+        ],
         created_at: Math.floor(Date.now() / 1000),
       },
       this.secretKey(password)
@@ -293,6 +377,8 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         tags: [
           ['e', replyToId, '', 'reply'],
           ['p', id],
+          ...this.hashtagTags(this.buildContent(commentPost)),
+          ...(await this.buildMediaTags(commentPost)),
         ],
         created_at: Math.floor(Date.now() / 1000),
       },
