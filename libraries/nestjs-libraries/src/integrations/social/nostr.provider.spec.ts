@@ -83,7 +83,7 @@ jest.mock('nostr-tools', () => {
   };
 });
 
-import { getPublicKey, verifyEvent } from 'nostr-tools';
+import { getPublicKey, nip19, verifyEvent } from 'nostr-tools';
 import { NostrProvider } from '@gitroom/nestjs-libraries/integrations/social/nostr.provider';
 import { AuthService } from '@gitroom/helpers/auth/auth.service';
 import type { PostDetails } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
@@ -114,6 +114,9 @@ describe('NostrProvider', () => {
     state.rejectedRelays.clear();
     state.profileEvent = null;
     state.poolQueries = [];
+    // the relay size limit is checked against NIP-11 over the network: keep the
+    // suite offline by answering "no advertised limit"
+    (provider as any).relayMessageLimit = async () => undefined;
   });
 
   describe('channel contract', () => {
@@ -122,19 +125,26 @@ describe('NostrProvider', () => {
       expect(provider.name).toBe('Nostr');
       expect(provider.editor).toBe('normal');
       expect(provider.scopes).toEqual([]);
-      expect(provider.maxLength()).toBe(100000);
+      // NIP-11: the strictest of the default relays advertises a 131072 byte
+      // message, and 30000 characters always fit inside it
+      expect(provider.maxLength()).toBe(30000);
     });
 
-    it('asks for the hex private key as a password field', async () => {
+    it('asks for an nsec or hex private key as a password field', async () => {
       const [field, ...rest] = await provider.customFields();
 
       expect(rest).toEqual([]);
       expect(field.key).toBe('password');
       expect(field.type).toBe('password');
+      expect(field.label).toMatch(/nsec1… or 64-character hex/);
+
       // The UI splits the string on '/' and compiles the inner pattern.
-      expect(field.validation).toBe('/^.{3,}$/');
-      const pattern = field.validation.split('/')[1];
-      expect(new RegExp(pattern).test(TEST_PRIVATE_KEY)).toBe(true);
+      const pattern = field.validation.slice(1, field.validation.lastIndexOf('/'));
+      const test = (value: string) => new RegExp(pattern).test(value);
+      expect(test(TEST_PRIVATE_KEY)).toBe(true);
+      expect(test(nip19.nsecEncode(keyBytes()))).toBe(true);
+      expect(test('not-a-key')).toBe(false);
+      expect(test('ab'.repeat(20))).toBe(false);
     });
 
     it('has no OAuth refresh or authorisation URL of its own', async () => {
@@ -176,10 +186,15 @@ describe('NostrProvider', () => {
       expect(result).toMatchObject({
         id: pubkey(),
         name: 'Nathan Day',
-        username: 'nathan',
+        username: nip19.npubEncode(pubkey()),
         picture: 'https://cdn.example/p.png',
         refreshToken: '',
       });
+
+      // the channel keeps a per-channel relay list from the connect form
+      expect(result.additionalSettings).toEqual([
+        expect.objectContaining({ title: 'Relays', type: 'textarea' }),
+      ]);
 
       expect(state.poolQueries).toEqual([
         {
@@ -215,7 +230,7 @@ describe('NostrProvider', () => {
       });
 
       expect(result.name).toBe('Nathan');
-      expect(result.username).toBe('nathan');
+      expect(result.username).toBe(nip19.npubEncode(pubkey()));
       expect(result.picture).toBe('');
     });
 
@@ -226,7 +241,7 @@ describe('NostrProvider', () => {
       });
 
       expect(result.name).toBe('No Name');
-      expect(result.username).toBe('nousername');
+      expect(result.username).toBe(nip19.npubEncode(pubkey()));
       expect(result.picture).toBe('');
     });
 
@@ -239,7 +254,7 @@ describe('NostrProvider', () => {
       });
 
       expect(result.name).toBe('No Name');
-      expect(result.username).toBe('nousername');
+      expect(result.username).toBe(nip19.npubEncode(pubkey()));
     });
 
     it('ignores metadata that carries no name', async () => {
@@ -254,8 +269,25 @@ describe('NostrProvider', () => {
       });
 
       expect(result.name).toBe('No Name');
-      expect(result.username).toBe('nousername');
+      expect(result.username).toBe(nip19.npubEncode(pubkey()));
       expect(result.picture).toBe('');
+    });
+
+    it('accepts an nsec key and signs as the same account', async () => {
+      const fromHex = await provider.authenticate({
+        code: authCode({ password: TEST_PRIVATE_KEY }),
+        codeVerifier: 'verifier',
+      });
+      const fromNsec = await provider.authenticate({
+        code: authCode({ password: nip19.nsecEncode(keyBytes()) }),
+        codeVerifier: 'verifier',
+      });
+
+      expect(fromNsec.id).toBe(fromHex.id);
+      // the token stores the canonical hex key, so both channels sign alike
+      expect(AuthService.verifyJWT(fromNsec.accessToken).password).toBe(
+        TEST_PRIVATE_KEY
+      );
     });
 
     it('rejects a code that is not a base64 JSON payload', async () => {
@@ -264,7 +296,7 @@ describe('NostrProvider', () => {
         codeVerifier: 'verifier',
       });
 
-      expect(result).toBe('Invalid credentials');
+      expect(result).toMatch(/connection details/i);
     });
 
     it('rejects a payload with no private key', async () => {
@@ -273,7 +305,16 @@ describe('NostrProvider', () => {
         codeVerifier: 'verifier',
       });
 
-      expect(result).toBe('Invalid credentials');
+      expect(result).toMatch(/private key/i);
+    });
+
+    it('rejects a key that is neither nsec nor 64-character hex', async () => {
+      const result = await provider.authenticate({
+        code: authCode({ password: 'not-a-key' }),
+        codeVerifier: 'verifier',
+      });
+
+      expect(result).toMatch(/Unrecognised Nostr key/);
     });
   });
 
