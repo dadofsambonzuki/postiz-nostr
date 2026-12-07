@@ -856,12 +856,6 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     ];
   }
 
-  // The relays the channel reads from. A parallel PR makes this come from the
-  // channel's settings and NOSTR_RELAYS; analytics only needs the list.
-  private relayList(): string[] {
-    return list;
-  }
-
   // Relays are the only source: every interaction that names this account in a
   // `p` tag is reachable with a filter, so the graph is built from what the
   // relays actually store rather than from an API.
@@ -886,7 +880,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     const fetchEvents = async (filter: any) => {
       try {
         // maxWait keeps one silent relay from holding the whole panel open.
-        return await pool.querySync(this.relayList(), filter, { maxWait: 8000 });
+        return await pool.querySync(this.resolveRelays(), filter, { maxWait: 8000 });
       } catch (err) {
         return [];
       }
