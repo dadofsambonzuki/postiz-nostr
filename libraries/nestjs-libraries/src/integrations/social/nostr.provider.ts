@@ -13,11 +13,19 @@ import mime from 'mime';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import {
   getPublicKey,
+  generateSecretKey,
   nip19,
   Relay,
   finalizeEvent,
   SimplePool,
+  type Event,
+  type EventTemplate,
 } from 'nostr-tools';
+import {
+  BunkerSigner,
+  parseBunkerInput,
+  type BunkerPointer,
+} from 'nostr-tools/nip46';
 
 import WebSocket from 'ws';
 import { AuthService } from '@gitroom/helpers/auth/auth.service';
@@ -48,6 +56,18 @@ const RELAY_LIMIT_TTL = 60 * 60 * 1000;
 // The ["EVENT", …] wrapper plus the id, pubkey, signature and tags.
 const EVENT_OVERHEAD = 1000;
 
+// A channel is authorised either by a key Postiz holds, or by a NIP-46 bunker
+// that signs for it; the access token carries whichever one this channel is.
+type ChannelCredential =
+  | { kind: 'key'; key: string }
+  | {
+      kind: 'bunker';
+      pubkey: string;
+      relays: string[];
+      secret: string | null;
+      localKey: string;
+    };
+
 type DecodedProfile =
   | { type: 'npub'; data: string }
   | { type: 'nprofile'; data: { pubkey: string } };
@@ -60,7 +80,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   scopes = [] as string[];
   editor = 'normal' as const;
   toolTip =
-    'Paste your Nostr private key as a 64-character hex string — it is stored encrypted with this channel.'
+    'Paste your Nostr private key as nsec1… or 64-character hex, or a bunker:// link to sign with a remote signer.'
 
   maxLength() {
     // NIP-11: relays advertise the limit for a whole websocket message, not
@@ -76,9 +96,9 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     return [
       {
         key: 'password',
-        label: 'Nostr private key (nsec1… or 64-character hex)',
-        hint: 'An nsec1… key or its 64-character hex form; stored encrypted with this channel',
-        validation: `/^\\s*(nsec1[02-9ac-hj-np-z]{58}|[0-9a-fA-F]{64})\\s*$/`,
+        label: 'Nostr private key (nsec1… or 64-character hex) or bunker:// link',
+        hint: 'An nsec1… key, its 64-character hex form, or a bunker:// link to sign with a remote signer — stored encrypted with this channel',
+        validation: `/^\\s*(nsec1[02-9ac-hj-np-z]{58}|[0-9a-fA-F]{64}|bunker:[^\\s]+)\\s*$/`,
         type: 'password' as const,
       },
     ];
@@ -281,6 +301,141 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     return Uint8Array.from(Buffer.from(parsed.hex, 'hex'));
   }
 
+  // The token says how this channel is authorised: a key it holds, or a bunker
+  // that signs for it. Channels connected before NIP-46 carried only a key.
+  private credentialFromToken(accessToken: string): ChannelCredential {
+    const payload = AuthService.verifyJWT(accessToken) as any;
+    if (payload?.bunker?.localKey) {
+      return { kind: 'bunker', ...payload.bunker };
+    }
+
+    return { kind: 'key', key: payload?.password };
+  }
+
+  private bunkerSigner(credential: {
+    pubkey: string;
+    relays: string[];
+    secret: string | null;
+    localKey: string;
+  }) {
+    return BunkerSigner.fromBunker(
+      Uint8Array.from(Buffer.from(credential.localKey, 'hex')),
+      {
+        pubkey: credential.pubkey,
+        relays: credential.relays,
+        secret: credential.secret,
+      },
+      { pool }
+    );
+  }
+
+  // One seam for both kinds of channel: a key signs here, a bunker is asked
+  // over its relay (NIP-46) and the answer is the signed event.
+  private async signEvent(
+    template: EventTemplate,
+    credential: ChannelCredential
+  ): Promise<Event> {
+    if (credential.kind === 'key') {
+      return finalizeEvent(template, this.secretKey(credential.key));
+    }
+
+    const signer = this.bunkerSigner(credential);
+    await signer.connect();
+    try {
+      return await signer.signEvent(template);
+    } finally {
+      await signer.close();
+    }
+  }
+
+  private channelDetails(
+    pubkey: string,
+    user: any,
+    tokenPayload: object
+  ): AuthTokenDetails {
+    return {
+      id: pubkey,
+      name: user.display_name || user.displayName || user.name || 'No Name',
+      accessToken: AuthService.signJWT(tokenPayload),
+      refreshToken: '',
+      expiresIn: dayjs().add(200, 'year').unix() - dayjs().unix(),
+      picture: user?.picture || '',
+      username: nip19.npubEncode(pubkey),
+      additionalSettings: [
+        {
+          title: RELAYS_SETTING_TITLE,
+          description:
+            'Comma or newline separated relays to publish this channel to (ws:// or wss://). Leave empty to use the server default.',
+          type: 'textarea' as const,
+          value: '',
+        },
+      ],
+    };
+  }
+
+  // NIP-46: the signer holds the key, so connecting means asking it who it
+  // signs as. The local key that talks to it is kept in the channel token so
+  // the conversation can be resumed on every later publish.
+  private async authenticateBunker(
+    value: string
+  ): Promise<AuthTokenDetails | string> {
+    let pointer: BunkerPointer | null = null;
+    try {
+      pointer = await parseBunkerInput(value);
+    } catch (err) {
+      pointer = null;
+    }
+
+    if (!pointer) {
+      return 'That bunker:// link is not valid. Paste the whole link from your signer, including its pubkey and relay.';
+    }
+
+    const localKey = Buffer.from(generateSecretKey()).toString('hex');
+
+    let pubkey = '';
+    try {
+      const signer = this.bunkerSigner({
+        pubkey: pointer.pubkey,
+        relays: pointer.relays,
+        secret: pointer.secret,
+        localKey,
+      });
+      await signer.connect();
+      try {
+        pubkey = await signer.getPublicKey();
+      } finally {
+        await signer.close();
+      }
+    } catch (err: any) {
+      // nostr-tools rejects this one with the signer's own error string
+      const reason =
+        typeof err === 'string'
+          ? err
+          : err?.message || 'no response from its relay';
+      return `The remote signer refused the connection: ${reason}. Check that the signer is running, that the relay in the link is reachable, and that the link is the one the signer is showing.`;
+    }
+
+    if (!/^[0-9a-f]{64}$/i.test(pubkey || '')) {
+      return 'The remote signer answered with something that is not a public key.';
+    }
+
+    let user: any = {};
+    try {
+      user = await this.findRelayInformation(pubkey, this.resolveRelays());
+    } catch {
+      user = {};
+    }
+
+    return this.channelDetails(pubkey, user, {
+      bunker: {
+        pubkey: pointer.pubkey,
+        relays: pointer.relays,
+        secret: pointer.secret,
+        localKey,
+      },
+    });
+  }
+
   // Comma or newline separated list -> ws:// and wss:// URLs only, trimmed,
   // deduplicated and capped. Invalid entries are dropped, never thrown.
   private parseRelays(value: string | undefined | null): string[] {
@@ -427,7 +582,13 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       return 'Could not read the connection details. Close this window and try connecting again.';
     }
 
-    const parsed = this.normaliseSecretKey(body?.password || '');
+    const value = (body?.password || '').trim();
+
+    if (/^bunker:/i.test(value)) {
+      return this.authenticateBunker(value);
+    }
+
+    const parsed = this.normaliseSecretKey(value);
     if ('error' in parsed) {
       return parsed.error;
     }
@@ -441,26 +602,9 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
       user = {};
     }
 
-    return {
-      id: pubkey,
-      name: user.display_name || user.displayName || user.name || 'No Name',
-      // Store the canonical hex form so keys connected before this change keep
-      // working, and new nsec connections sign exactly the same way.
-      accessToken: AuthService.signJWT({ password: parsed.hex }),
-      refreshToken: '',
-      expiresIn: dayjs().add(200, 'year').unix() - dayjs().unix(),
-      picture: user?.picture || '',
-      username: nip19.npubEncode(pubkey),
-      additionalSettings: [
-        {
-          title: RELAYS_SETTING_TITLE,
-          description:
-            'Comma or newline separated relays to publish this channel to (ws:// or wss://). Leave empty to use the server default.',
-          type: 'textarea' as const,
-          value: '',
-        },
-      ],
-    };
+    // Store the canonical hex form so keys connected before nsec support keep
+    // working, and new nsec connections sign exactly the same way.
+    return this.channelDetails(pubkey, user, { password: parsed.hex });
   }
 
   // NIP-23: the `d` tag is the article's identifier, and an event with the same
@@ -514,14 +658,16 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   // BUD-11: the token is a signed kind 24242 event, base64url without padding.
   // Some servers (khatru based, so haven) decode it with a padded decoder and
   // answer 404, which the caller retries with padding.
-  private blossomAuthorization(
+  private async blossomAuthorization(
     verb: 'upload' | 'delete',
     sha256: string,
     mimeType: string,
-    secretKey: Uint8Array,
+    credential: ChannelCredential,
     padded = false
   ) {
-    const event = finalizeEvent(
+    // A bunker channel has to be asked for this one too, or its media uploads
+    // fail while its notes publish.
+    const event = await this.signEvent(
       {
         kind: 24242,
         content: `${verb === 'upload' ? 'Upload' : 'Delete'} ${sha256}`,
@@ -533,7 +679,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         ],
         created_at: dayjs().unix(),
       },
-      secretKey
+      credential
     );
 
     const json = Buffer.from(JSON.stringify(event)).toString('base64');
@@ -548,7 +694,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     server: string,
     bytes: Buffer,
     mimeType: string,
-    secretKey: Uint8Array
+    credential: ChannelCredential
   ): Promise<{ url: string; sha256: string }> {
     const sha256 = createHash('sha256').update(bytes).digest('hex');
 
@@ -557,11 +703,11 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         const response = await this.fetch(`${server}/upload`, {
           method: 'PUT',
           headers: {
-            Authorization: this.blossomAuthorization(
+            Authorization: await this.blossomAuthorization(
               'upload',
               sha256,
               mimeType,
-              secretKey,
+              credential,
               padded
             ),
             'Content-Type': mimeType,
@@ -590,7 +736,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
   // post is worse than publishing one that still points here.
   private async mirrorMediaToBlossom(
     post: PostDetails,
-    secretKey: Uint8Array
+    credential: ChannelCredential
   ): Promise<PostDetails> {
     const servers = this.blossomServers();
     if (!servers.length || !post.media?.length) {
@@ -616,7 +762,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
               server,
               bytes,
               mimeType,
-              secretKey
+              credential
             );
             break;
           } catch (err) {
@@ -755,11 +901,10 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     postDetails: PostDetails[],
     integration?: Integration
   ): Promise<PostResponse[]> {
-    const { password } = AuthService.verifyJWT(accessToken) as any;
+    const credential = this.credentialFromToken(accessToken);
     const [firstPost] = postDetails;
-    const secretKey = this.secretKey(password);
     // Blossom first: the note and its imeta tags must carry the blob urls.
-    const mirrored = await this.mirrorMediaToBlossom(firstPost, secretKey);
+    const mirrored = await this.mirrorMediaToBlossom(firstPost, credential);
     const content = this.buildContent(mirrored);
     const settings = (firstPost.settings || {}) as any;
     const article = settings.post_type === 'article';
@@ -767,7 +912,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     await this.assertContentFits(content, this.resolveRelays(integration));
 
     const mediaTags = await this.buildMediaTags(mirrored);
-    const textEvent = finalizeEvent(
+    const textEvent = await this.signEvent(
       {
         kind: article ? 30023 : 1, // NIP-23 long-form, or a text note
         content,
@@ -780,7 +925,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
             ],
         created_at: Math.floor(Date.now() / 1000),
       },
-      secretKey
+      credential
     );
 
     const eventId = await this.publish(
@@ -813,16 +958,15 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
     postDetails: PostDetails[],
     integration: Integration
   ): Promise<PostResponse[]> {
-    const { password } = AuthService.verifyJWT(accessToken) as any;
+    const credential = this.credentialFromToken(accessToken);
     const [commentPost] = postDetails;
     const replyToId = lastCommentId || postId;
-    const secretKey = this.secretKey(password);
-    const mirrored = await this.mirrorMediaToBlossom(commentPost, secretKey);
+    const mirrored = await this.mirrorMediaToBlossom(commentPost, credential);
     const content = this.buildContent(mirrored);
 
     await this.assertContentFits(content, this.resolveRelays(integration));
 
-    const textEvent = finalizeEvent(
+    const textEvent = await this.signEvent(
       {
         kind: 1, // Text note
         content,
@@ -837,7 +981,7 @@ export class NostrProvider extends SocialAbstract implements SocialProvider {
         ],
         created_at: Math.floor(Date.now() / 1000),
       },
-      secretKey
+      credential
     );
 
     const eventId = await this.publish(
